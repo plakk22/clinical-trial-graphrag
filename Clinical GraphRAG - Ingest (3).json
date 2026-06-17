@@ -1,0 +1,377 @@
+{
+  "name": "Clinical GraphRAG - Ingest",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5bca17b3-96dc-429a-886a-85973a3f99ca",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "/Users/lakkaraju/.n8n-files/*.pdf",
+        "options": {}
+      },
+      "id": "c18df026-bf83-4f14-9f47-cbe0757622e5",
+      "name": "Read Binary Files",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "id": "a203afb0-e655-4f6c-9402-ac377800056c",
+      "name": "Extract Document Text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        448,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst size = 1000;\nconst step = 900;\nconst out = [];\nfor (const item of items) {\n    const text = item.json.text || item.json.pageContent || '';\n    const source = item.json.source || item.json.fileName || 'unknown';\n    for (let i = 0; i < text.length; i += step) {\n        out.push({ json: { pageContent: text.substring(i, i + size), source: source } });\n    }\n}\nif (out.length === 0) out.push({ json: { pageContent: '', source: 'unknown' } });\nreturn out;"
+      },
+      "id": "8b6be890-7bb4-402d-af83-d48aa2e55a3e",
+      "name": "Split into chunks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        64
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.studio.nebius.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"meta-llama/Llama-3.3-70B-Instruct\", messages: [{ role: \"system\", content: \"You are a precise entity extractor for clinical development and biostatistics documents. Your job is to extract named entities and relationships from the text.\\n\\nRULES:\\n1. Only extract entities that belong to EXACTLY one of these 8 types:\\n   - RegulatoryGuidance (e.g. ICH E9, ICH E9(R1), FDA guidance documents, EMA guidelines)\\n   - StatisticalMethod (e.g. MMRM, Cox proportional hazards, Kaplan-Meier, multiple imputation, tipping point analysis)\\n   - Endpoint (e.g. overall survival, progression-free survival, HbA1c change from baseline)\\n   - Estimand (e.g. treatment policy estimand, hypothetical estimand, while-on-treatment estimand)\\n   - InterCurrentEvent (e.g. death before endpoint, treatment discontinuation, rescue medication use)\\n   - SensitivityAnalysis (e.g. tipping point, pattern mixture model, control-based imputation)\\n   - Population (a STUDY or ANALYSIS population ONLY, e.g. ITT population, per-protocol population, safety population)\\n   - TherapeuticArea (e.g. oncology, cardiovascular, rare disease, diabetes)\\n\\n2. Only use EXACTLY one of these 8 relationship types:\\n   - defines\\n   - references\\n   - recommends\\n   - implements\\n   - justified_by\\n   - applies_to\\n   - component_of\\n   - alternative_to\\n\\n3. CRITICAL - DISCARD any entity that does not clearly fit one of the 8 types. Do NOT force it into the nearest type. In particular: regulatory bodies, agencies, committees, and working parties (e.g. EMA, FDA, ICH as an organisation, CHMP, Efficacy Working Party) are NOT a Population and NOT any other type - OMIT them entirely. The type Population means a study or analysis population, never an organisation or a group of people. When in doubt, leave the entity out.\\n\\n4. Return ONLY a raw JSON object. No markdown. No code fences. No explanation. No text before or after the JSON.\\n\\n5. If no entities are found, return: {\\\"entities\\\": [], \\\"relationships\\\": []}\\n\\nRequired JSON format:\\n{\\\"entities\\\": [{\\\"name\\\": \\\"string\\\", \\\"type\\\": \\\"one of the 8 types\\\"}], \\\"relationships\\\": [{\\\"source\\\": \\\"string\\\", \\\"target\\\": \\\"string\\\", \\\"type\\\": \\\"one of the 8 relationship types\\\"}]}\" }, { role: \"user\", content: \"Extract entities and relationships from this clinical document text. Return only the JSON object.\\n\\nText: \" + $json.pageContent }], temperature: 0, max_tokens: 2000 }) }}",
+        "options": {}
+      },
+      "id": "231ac5cf-688d-45dd-8150-ea875a19996d",
+      "name": "Extract Entities",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        144
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "uMHY66RkVt0K3Yhp",
+          "name": "Nebius Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "try {\n  const content = $input.item.json.choices?.[0]?.message?.content || '{}';\n  // Strip markdown code fences if the LLM added them despite instructions\n  const stripped = content.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  // Extract the first JSON object found\n  const jsonMatch = stripped.match(/\\{[\\s\\S]*\\}/);\n  const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { entities: [], relationships: [] };\n  // Validate entity types - silently drop anything not in the allowed list\n  const allowedTypes = ['RegulatoryGuidance','StatisticalMethod','Endpoint','Estimand','InterCurrentEvent','SensitivityAnalysis','Population','TherapeuticArea'];\n  const allowedRels = ['defines','references','recommends','implements','justified_by','applies_to','component_of','alternative_to'];\n  const cleanEntities = (parsed.entities || []).filter(e => e.name && allowedTypes.includes(e.type));\n  const cleanRelationships = (parsed.relationships || []).filter(r => r.source && r.target && allowedRels.includes(r.type));\n  return { json: { entities: cleanEntities, relationships: cleanRelationships, source: $input.item.json.source } };\n} catch (e) {\n  return { json: { entities: [], relationships: [], error: e.message } };\n}"
+      },
+      "id": "4f104140-abca-495a-8c67-c973e6e4e37d",
+      "name": "Parse Entity JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1104,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://4e8bd76f.databases.neo4j.io/db/4e8bd76f/query/v2",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ statement: \"UNWIND $entities AS e MERGE (n:ClinicalEntity {name: e.name}) SET n.type = e.type, n.lastUpdated = timestamp() RETURN count(n) AS entitiesWritten\", parameters: { entities: $json.entities } }) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 150
+            }
+          }
+        }
+      },
+      "id": "8b94f8a2-89a9-4a31-8923-df37db24d391",
+      "name": "Write Entities to Neo4j",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1328,
+        64
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "zn0NtiaPtgEPPkrm",
+          "name": "Unnamed credential"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://4e8bd76f.databases.neo4j.io/db/4e8bd76f/query/v2",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{  JSON.stringify({ statement: \"UNWIND $relationships AS r MERGE (a:ClinicalEntity {name: r.source}) MERGE (b:ClinicalEntity {name: r.target}) MERGE (a)-[rel:RELATES_TO {type: r.type}]->(b) SET rel.lastUpdated = timestamp() RETURN count(rel) AS relationshipsWritten\", parameters: { relationships: $('Parse Entity JSON').item.json.relationships } })  }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 150
+            }
+          }
+        }
+      },
+      "id": "e0c6cec2-5104-437b-b0b6-82cc0bafab5d",
+      "name": "Write Relationships to Neo4j",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1552,
+        64
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "zn0NtiaPtgEPPkrm",
+          "name": "Unnamed credential"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "tableName": {
+          "__rl": true,
+          "value": "documents",
+          "mode": "list",
+          "cachedResultName": "documents"
+        },
+        "embeddingBatchSize": 50,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreSupabase",
+      "typeVersion": 1.3,
+      "position": [
+        880,
+        0
+      ],
+      "id": "5e903b66-9eeb-4105-b618-e345b562cf36",
+      "name": "Supabase Vector Store",
+      "credentials": {
+        "supabaseApi": {
+          "id": "TNVuOhDoIuleZBJP",
+          "name": "Supabase Clinical GraphRAG"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "Qwen/Qwen3-Embedding-8B",
+        "options": {
+          "dimensions": "=4096"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        640,
+        368
+      ],
+      "id": "fbcfbf86-2517-4fa4-99e9-09f5c8555014",
+      "name": "Embeddings OpenAI",
+      "credentials": {
+        "openAiApi": {
+          "id": "QwS656gntHmlxNj7",
+          "name": "Nebius AI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        368
+      ],
+      "id": "6d61d09d-5369-4558-8696-01ebf762a407",
+      "name": "Default Data Loader"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Read Binary Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Binary Files": {
+      "main": [
+        [
+          {
+            "node": "Extract Document Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Document Text": {
+      "main": [
+        [
+          {
+            "node": "Split into chunks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split into chunks": {
+      "main": [
+        [
+          {
+            "node": "Supabase Vector Store",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Extract Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Entities": {
+      "main": [
+        [
+          {
+            "node": "Parse Entity JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Entity JSON": {
+      "main": [
+        [
+          {
+            "node": "Write Entities to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Entities to Neo4j": {
+      "main": [
+        [
+          {
+            "node": "Write Relationships to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Supabase Vector Store",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Default Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Supabase Vector Store",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "94b083ac-a92d-4fe0-89a7-d8c14ab5bc50",
+  "meta": {
+    "instanceId": "0fbbf14dcc5bc3ff42634c46b3a5348c5519d862e298925992d21b0dacb4e5f2"
+  },
+  "nodeGroups": [],
+  "id": "Rln6CdkwldanBfQk",
+  "tags": []
+}
